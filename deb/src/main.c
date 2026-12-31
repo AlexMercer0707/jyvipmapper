@@ -371,8 +371,8 @@ static CFMutableDictionaryRef prefs_load(void)
     CFRelease(d);
     if (!pl) return NULL;
     if (CFGetTypeID(pl) != CFDictionaryGetTypeID()) { CFRelease(pl); return NULL; }
-    CFMutableDictionaryRef md = CFPropertyListCreateDeepCopy(kCFAllocatorDefault, pl,
-                                                             kCFPropertyListMutableContainers);
+    CFMutableDictionaryRef md = (CFMutableDictionaryRef)CFPropertyListCreateDeepCopy(
+        kCFAllocatorDefault, pl, kCFPropertyListMutableContainers);
     CFRelease(pl);
     return md;
 }

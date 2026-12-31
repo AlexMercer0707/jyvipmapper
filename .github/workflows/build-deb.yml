@@ -20,10 +20,17 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld dpkg-dev file xz-utils
-          sudo apt-get install -y -qq ldid || echo "ldid package not available, will skip ad-hoc signing"
           clang --version | head -1
           ls -la /usr/bin/ld64.lld /usr/bin/ld.lld* 2>/dev/null || true
-          which ldid || true
+          # ldid：Procursus 官方预编译的 Linux x86_64 版本，用于给 Mach-O 做 ad-hoc 伪签名
+          curl -fsSL -o /tmp/ldid "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" || true
+          if [ -s /tmp/ldid ]; then
+            sudo install -m 755 /tmp/ldid /usr/local/bin/ldid
+            ldid -h 2>&1 | head -1 || true
+            which ldid
+          else
+            echo "ldid 下载失败，将跳过伪签名"
+          fi
 
       - name: Fetch iPhoneOS SDK (headers + .tbd stubs)
         run: |
