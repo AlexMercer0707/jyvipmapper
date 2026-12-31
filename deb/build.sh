@@ -52,7 +52,8 @@ for s in postinst prerm; do
 done
 
 echo "==> building deb"
-dpkg-deb --build --root-owner-group pkg "dist/jyvipmapper_${VERSION}_${ARCH}.deb"
+# -Zxz：老版本 dpkg / iOS 上的 Sileo 对 zstd 支持不一，统一用 xz 兼容性最好
+dpkg-deb -Zxz --build --root-owner-group pkg "dist/jyvipmapper_${VERSION}_${ARCH}.deb"
 ls -lh dist/
 dpkg-deb -I "dist/jyvipmapper_${VERSION}_${ARCH}.deb"
 dpkg-deb -c "dist/jyvipmapper_${VERSION}_${ARCH}.deb"
