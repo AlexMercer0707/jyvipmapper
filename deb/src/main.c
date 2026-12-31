@@ -4,7 +4,8 @@
  * 不做注入、不改 App、不改 daemon；全部动作基于对 2.16.54 二进制的逆向结论：
  *   1. SpringBoardService.dylib 内嵌 2096-bit RSA 公钥（406 字节 base64，含 CR），
  *      用它对登录接口响应里的 `t` 字段做 RS256 验签。本程序把该公钥原地替换成自己的公钥（同长度），
- *      原文件备份为 SpringBoardService.dylib.jyvip.bak。
+ *      原文件备份为 SpringBoardService.dylib.jyvip.bak；替换后按原签名结构重算 CodeDirectory 页哈希，
+ *      否则 amfid 会以 code signature invalid 拒绝加载，SpringBoard 会陷入崩溃循环（卡注销转圈）。
  *   2. SpringBoardService 读取 NSUserDefaults suite `ldys3Settings` 的 `ldys3_apiHost`（默认 https://wkwk.xor.moe）。
  *      本程序把它改成 http://127.0.0.1:1203 并杀掉 cfprefsd 让其从磁盘重载。
  *   3. 本程序在 127.0.0.1:1203 起 HTTP 服务，用内置私钥签发 RS256 JWT 作为登录响应；
@@ -36,7 +37,9 @@
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/sysctl.h>
 
+#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
@@ -245,6 +248,198 @@ static void killall_proc(const char *name)
     }
 }
 
+/* 读取当前 SpringBoard 进程 PID（无则返回 0），用于注销后判断是否陷入崩溃循环 */
+static pid_t springboard_pid(void)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return 0;
+    size_t alloc = sz + 8192;
+    uint8_t *buf = (uint8_t *)malloc(alloc);
+    if (!buf) return 0;
+    size_t got = alloc;
+    if (sysctl(mib, 4, buf, &got, NULL, 0) != 0) { free(buf); return 0; }
+    size_t cnt = got / sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = (struct kinfo_proc *)buf;
+    pid_t found = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(kp[i].kp_proc.p_comm, "SpringBoard") == 0) {
+            found = kp[i].kp_proc.p_pid;
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+/* ------------------------------------------------------------------ 代码签名页哈希重算
+ *
+ * SpringBoardService.dylib 是 ldid 伪签名：SuperBlob 里只有 CodeDirectory(SHA-1)、
+ * 备用 CodeDirectory(SHA-256) 与 Requirements，没有 CMS 证书链。
+ * 原地改掉 406 字节公钥后，CodeDirectory 中按 4KB 页算出的哈希全部失效，
+ * amfid 会以 code signature invalid 拒绝加载 -> SpringBoard 被 dyld 终止 -> launchd 反复拉起 -> 卡注销转圈。
+ * 这里保留原有 identifier / requirements / CD 结构，只把每个 CodeDirectory 的页哈希重算写回原槽位，
+ * 等价于对修改后的文件重新做了一次伪签名；amfid 侧看到的就是签名有效的二进制。
+ */
+
+static uint32_t rd_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_be64(const uint8_t *p)
+{
+    return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
+}
+
+static int macho_rehash_slice(uint8_t *buf, size_t slice_off, size_t slice_size,
+                              int write_back, int *cd_out, int *pages_out)
+{
+    if (slice_size < 32) return -1;
+    uint8_t *h = buf + slice_off;
+    if (rd_le32(h) != 0xfeedfacf) return -2;            /* 只处理 arm64 MH_MAGIC_64 */
+    uint32_t ncmds = rd_le32(h + 16);
+    uint32_t sizeofcmds = rd_le32(h + 20);
+    if ((uint64_t)32 + sizeofcmds > slice_size || ncmds > 4096) return -3;
+
+    uint32_t sig_off = 0, sig_size = 0;
+    size_t pos = 32;
+    uint64_t lc_end = 32 + (uint64_t)sizeofcmds;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (pos + 8 > lc_end || pos + 8 > slice_size) return -3;
+        uint32_t cmd = rd_le32(h + pos);
+        uint32_t csz = rd_le32(h + pos + 4);
+        if (csz < 8 || pos + csz > lc_end || pos + csz > slice_size) return -3;
+        if (cmd == 0x1d && csz >= 16) {                 /* LC_CODE_SIGNATURE */
+            sig_off = rd_le32(h + pos + 8);
+            sig_size = rd_le32(h + pos + 12);
+        }
+        pos += csz;
+    }
+    if (!sig_off || sig_size < 12 || (uint64_t)sig_off + sig_size > slice_size) return -4;
+
+    uint8_t *sb = h + sig_off;
+    if (rd_be32(sb) != 0xfade0cc0) return -5;           /* CSMAGIC_EMBEDDED_SIGNATURE */
+    uint32_t count = rd_be32(sb + 8);
+    if (count == 0 || count > 16 || 12 + (uint64_t)count * 8 > sig_size) return -5;
+
+    int cds = 0, pages_total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t boff = rd_be32(sb + 12 + i * 8 + 4);
+        if ((uint64_t)boff + 44 > sig_size) continue;
+        uint8_t *cd = sb + boff;
+        if (rd_be32(cd) != 0xfade0c02) continue;        /* 只处理 CodeDirectory */
+        uint32_t cdlen = rd_be32(cd + 4);
+        uint32_t hashOff = rd_be32(cd + 16);
+        uint32_t nSpecial = rd_be32(cd + 24);
+        uint32_t nCode = rd_be32(cd + 28);
+        uint32_t codeLimit = rd_be32(cd + 32);
+        uint8_t hashSize = cd[36];
+        uint8_t hashType = cd[37];
+        uint8_t pageShift = cd[39];
+        if (cdlen < 44 || cdlen > sig_size - boff) return -6;
+        if (hashSize == 0 || nCode == 0) return -7;
+        if ((uint64_t)hashOff + (uint64_t)nCode * hashSize > cdlen) return -7;
+        if ((uint64_t)nSpecial * hashSize > hashOff) return -7;
+        if (codeLimit > slice_size || codeLimit > sig_off) return -7;   /* 签名区不得被页哈希覆盖 */
+        if (pageShift < 12 || pageShift > 16) return -8;
+        if (hashType != 1 && hashType != 2 && hashType != 3) return -8;
+        if (hashType == 1 && hashSize != 20) return -8;
+        if ((hashType == 2 || hashType == 3) && hashSize > 32) return -8;
+
+        size_t page = (size_t)1 << pageShift;
+        for (uint32_t pg = 0; pg < nCode; pg++) {
+            size_t start = (size_t)pg * page;
+            size_t len = start < codeLimit ? codeLimit - start : 0;
+            if (len > page) len = page;
+            uint8_t dig[CC_SHA256_DIGEST_LENGTH];
+            uint8_t *dst = cd + hashOff + (size_t)pg * hashSize;
+            if (hashType == 1) {
+                CC_SHA1(h + start, (CC_LONG)len, dig);
+            } else {
+                CC_SHA256(h + start, (CC_LONG)len, dig);
+            }
+            if (write_back) {
+                memcpy(dst, dig, hashSize);
+            } else if (memcmp(dst, dig, hashSize) != 0) {
+                return -9;
+            }
+        }
+        cds++;
+        pages_total += (int)nCode;
+    }
+    if (cds == 0) return -10;
+    if (cd_out) *cd_out = cds;
+    if (pages_out) *pages_out = pages_total;
+    return 0;
+}
+
+/* write_back=1：重算并写回 buffer；write_back=0：只校验当前哈希是否与内容一致 */
+static int macho_rehash(uint8_t *buf, size_t n, int write_back, int *cd_out, int *pages_out)
+{
+    int cds = 0, pages = 0;
+    if (n < 8) return -1;
+    uint32_t magic = rd_be32(buf);
+    if (magic == 0xcafebabe) {                          /* FAT_MAGIC（大端） */
+        uint32_t nfat = rd_be32(buf + 4);
+        if (nfat == 0 || nfat > 8 || 8 + (uint64_t)nfat * 20 > n) return -2;
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *a = buf + 8 + (size_t)i * 20;
+            uint32_t off = rd_be32(a + 8);
+            uint32_t sz = rd_be32(a + 12);
+            if ((uint64_t)off + sz > n) return -2;
+            int c = 0, p = 0;
+            int rc = macho_rehash_slice(buf, off, sz, write_back, &c, &p);
+            if (rc != 0) return rc;
+            cds += c;
+            pages += p;
+        }
+        if (cd_out) *cd_out = cds;
+        if (pages_out) *pages_out = pages;
+        return 0;
+    }
+    if (magic == 0xcafebabf) {                          /* FAT_MAGIC_64（大端） */
+        uint32_t nfat = rd_be32(buf + 4);
+        if (nfat == 0 || nfat > 8 || 8 + (uint64_t)nfat * 32 > n) return -2;
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *a = buf + 8 + (size_t)i * 32;
+            uint64_t off = rd_be64(a + 8);
+            uint64_t sz = rd_be64(a + 16);
+            if (off + sz > n) return -2;
+            int c = 0, p = 0;
+            int rc = macho_rehash_slice(buf, (size_t)off, (size_t)sz, write_back, &c, &p);
+            if (rc != 0) return rc;
+            cds += c;
+            pages += p;
+        }
+        if (cd_out) *cd_out = cds;
+        if (pages_out) *pages_out = pages;
+        return 0;
+    }
+    int c = 0, p = 0;                                   /* 单架构 Mach-O */
+    int rc = macho_rehash_slice(buf, 0, n, write_back, &c, &p);
+    if (rc != 0) return rc;
+    if (cd_out) *cd_out = c;
+    if (pages_out) *pages_out = p;
+    return 0;
+}
+
+static int verify_dylib_signature(void)
+{
+    size_t n = 0;
+    uint8_t *d = read_whole_file(kDylibPath, &n);
+    if (!d) return -1;
+    int cds = 0, pages = 0;
+    int rc = macho_rehash(d, n, 0, &cds, &pages);
+    free(d);
+    return rc == 0 ? 0 : -1;
+}
+
 /* ------------------------------------------------------------------ dylib 公钥补丁 */
 
 enum { DY_MISSING = 0, DY_UNTOUCHED = 1, DY_PATCHED = 2, DY_UNKNOWN = 3 };
@@ -282,6 +477,8 @@ static int dylib_state_detail(int *nv, int *nm)
 
 static int dylib_state(void) { return dylib_state_detail(NULL, NULL); }
 
+static int restore_dylib(void);
+
 static int patch_dylib(int *count_out)
 {
     if (count_out) *count_out = 0;
@@ -316,6 +513,15 @@ static int patch_dylib(int *count_out)
         memcpy(d + offs[i], kMapperB64, kMapperB64Len);
     }
 
+    /* 关键：改字节后必须重算代码签名页哈希，否则 amfid 拒绝加载、SpringBoard 崩溃循环 */
+    int cds = 0, pages = 0;
+    int hrc = macho_rehash(d, n, 1, &cds, &pages);
+    if (hrc != 0) {
+        jlog("patch: 重算代码签名哈希失败 (rc=%d)，放弃写入并保持原文件", hrc);
+        free(d);
+        return -6;
+    }
+
     struct stat st;
     mode_t mode = 0644;
     uid_t uid = 0;
@@ -331,9 +537,36 @@ static int patch_dylib(int *count_out)
 
     int st2 = dylib_state();
     if (st2 != DY_PATCHED) { jlog("patch: 写入后校验失败 (state=%d)", st2); return -5; }
+    if (verify_dylib_signature() != 0) {
+        jlog("patch: 重签名后哈希校验仍不一致，立即从备份还原原版 dylib");
+        restore_dylib();
+        return -7;
+    }
     if (count_out) *count_out = cnt;
     jlog("patch: 原地替换厂家公钥 %d 处，文件长度不变 (%zu 字节)", cnt, n);
+    jlog("patch: 已重算代码签名 (%d 个 CodeDirectory / %d 页)，amfid 可正常校验", cds, pages);
     return cnt > 0 ? cnt : 0;
+}
+
+/* 兼容旧版本遗留：dylib 已替换成工具公钥但签名哈希失效（旧版没重签名）时，原地修复哈希 */
+static int resign_patched_dylib(void)
+{
+    if (dylib_state() != DY_PATCHED) return -1;
+    size_t n = 0;
+    uint8_t *d = read_whole_file(kDylibPath, &n);
+    if (!d) return -2;
+    int cds = 0, pages = 0;
+    int rc = macho_rehash(d, n, 1, &cds, &pages);
+    if (rc != 0) { jlog("resign: 重算代码签名哈希失败 (rc=%d)", rc); free(d); return -3; }
+    struct stat st;
+    mode_t mode = 0644; uid_t uid = 0; gid_t gid = 0;
+    if (stat(kDylibPath, &st) == 0) { mode = st.st_mode & 07777; uid = st.st_uid; gid = st.st_gid; }
+    rc = write_file_atomic(kDylibPath, d, n, mode, uid, gid);
+    free(d);
+    if (rc != 0) { jlog("resign: 写回失败: %s", strerror(errno)); return -4; }
+    if (verify_dylib_signature() != 0) { jlog("resign: 写入后哈希校验失败"); return -5; }
+    jlog("resign: 已重算代码签名 (%d 个 CodeDirectory / %d 页)", cds, pages);
+    return 0;
 }
 
 static int restore_dylib(void)
@@ -889,6 +1122,41 @@ static int start_server(void)
 /* ------------------------------------------------------------------ 守护模式 */
 
 static int g_tick = 0;
+static int g_sb_checking = 0;           /* 注销后监控 SpringBoard 是否恢复 */
+static int g_sb_check_ticks = 0;
+static pid_t g_sb_pid = 0;
+
+/* 注销后每 5s 采样一次 SpringBoard PID：
+ *   - 连续两次采到同一个 PID = 已恢复（说明重签名后的 dylib 被 amfid 接受）；
+ *   - PID 不断变化或 25s 内始终起不来 = 崩溃循环，立即还原原版 dylib 并再次注销，避免设备卡死在注销界面。 */
+static void respring_check_tick(void)
+{
+    if (!g_sb_checking) return;
+    g_sb_check_ticks++;
+    pid_t p = springboard_pid();
+    if (p > 0) {
+        if (g_sb_pid == p) {
+            jlog("SpringBoard 已恢复稳定运行 (pid=%d)", (int)p);
+            g_sb_checking = 0;
+            return;
+        }
+        if (g_sb_pid != 0) {
+            jlog("SpringBoard 重启后 PID 变化 (%d -> %d)，疑似崩溃循环", (int)g_sb_pid, (int)p);
+        }
+        g_sb_pid = p;
+        if (g_sb_check_ticks == 1) return;         /* 下个 tick 再确认是不是同一个 PID */
+    }
+    if (g_sb_check_ticks >= 5) {
+        jlog("SpringBoard 在 25s 内未稳定运行，判定补丁后崩溃循环；自动还原原版 dylib 并注销恢复");
+        g_sb_checking = 0;
+        if (restore_dylib() == 0) {
+            jlog("已还原原版 SpringBoardService.dylib（原始签名完整），现在注销 SpringBoard 恢复系统");
+        } else {
+            jlog("还原原版 dylib 失败，请手动用备份替换后重启");
+        }
+        killall_proc("SpringBoard");
+    }
+}
 
 static void timer_cb(CFRunLoopTimerRef timer, void *info)
 {
@@ -902,9 +1170,17 @@ static void timer_cb(CFRunLoopTimerRef timer, void *info)
 
     if (g_need_respring) {
         g_need_respring = 0;
-        jlog("注销 SpringBoard 以加载打过补丁的 dylib");
+        jlog("注销 SpringBoard 以加载已重算代码签名的 dylib");
         killall_proc("SpringBoard");
-        return;                         /* 下一拍再 ping */
+        g_sb_checking = 1;
+        g_sb_check_ticks = 0;
+        g_sb_pid = 0;
+        return;                         /* 下一拍开始监控 PID 并 ping */
+    }
+
+    if (g_sb_checking) {
+        respring_check_tick();
+        return;                         /* 监控期间不 ping，等 SpringBoard 稳定 */
     }
 
     int verbose = (g_tick <= 3) || (g_tick % 12 == 0);
@@ -928,11 +1204,23 @@ static int daemon_main(void)
         int rc = patch_dylib(&cnt);
         if (rc > 0) {
             g_need_respring = 1;
-        } else if (rc < 0) {
-            jlog("公钥补丁失败 (rc=%d)，稍后重试", rc);
+        } else if (rc == 0) {
+            jlog("公钥已是本工具公钥（可能被并发处理），跳过");
+        } else {
+            jlog("公钥补丁失败 (rc=%d)，保持原版 dylib 不注销", rc);
         }
     } else if (stt == DY_PATCHED) {
-        jlog("dylib 已是本工具公钥，跳过补丁");
+        if (verify_dylib_signature() == 0) {
+            jlog("dylib 已是本工具公钥且代码签名哈希有效，跳过补丁");
+        } else {
+            jlog("检测到 dylib 已是工具公钥但代码签名哈希失效（旧版遗留），原地重算签名");
+            if (resign_patched_dylib() == 0) {
+                g_need_respring = 1;
+            } else {
+                jlog("重算签名失败，从备份还原原版 dylib");
+                if (restore_dylib() == 0) g_need_respring = 1;
+            }
+        }
     } else if (stt == DY_MISSING) {
         jlog("未找到 %s（请确认「佳影游戏厅2」2.16.54 已安装）", kDylibPath);
     } else {
@@ -967,6 +1255,9 @@ static void print_state(void)
     printf("uid=%d euid=%d\n", (int)getuid(), (int)geteuid());
     printf("jailbreak: %s\n", access(JB_ROOT, F_OK) == 0 ? "rootless (/var/jb) 存在" : "/var/jb 不存在");
     printf("dylib: %s (vendor=%d, mapper=%d)\n", sn, nv, nm);
+    if (s == DY_PATCHED || s == DY_UNTOUCHED) {
+        printf("signature: %s\n", verify_dylib_signature() == 0 ? "有效（页哈希与内容一致）" : "无效（amfid 会拒绝加载）");
+    }
     printf("backup: %s\n", access(kBackupPath, F_OK) == 0 ? "存在" : "无");
 
     char *host = prefs_get_api_host();
@@ -1009,7 +1300,18 @@ static int cmd_unlock(void)
         int rc = patch_dylib(&cnt);
         if (rc > 0) patched_now = 1;
     } else if (stt == DY_PATCHED) {
-        jlog("dylib 已是工具公钥");
+        if (verify_dylib_signature() != 0) {
+            jlog("dylib 已是工具公钥但签名哈希失效，原地重算");
+            if (resign_patched_dylib() == 0) {
+                patched_now = 1;
+            } else {
+                jlog("重算签名失败，还原原版 dylib");
+                restore_dylib();
+                return 1;
+            }
+        } else {
+            jlog("dylib 已是工具公钥且签名有效");
+        }
     } else if (stt == DY_MISSING) {
         jlog("未找到 dylib，请先安装「佳影游戏厅2」2.16.54");
         return 1;

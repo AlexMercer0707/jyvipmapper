@@ -18,20 +18,20 @@
 
 解锁链路：
 
-1. 把 `SpringBoardService.dylib` 内嵌的**厂家公钥**（406 字节 base64，含 CR，两个 slice 各一处）**原地替换**为本工具内置的 2096-bit RSA 公钥（同长度 406 字节，不重签名）——原始文件备份为 `SpringBoardService.dylib.jyvip.bak`。
+1. 把 `SpringBoardService.dylib` 内嵌的**厂家公钥**（406 字节 base64，含 CR，两个 slice 各一处）**原地替换**为本工具内置的 2096-bit RSA 公钥（同长度 406 字节）——原始文件备份为 `SpringBoardService.dylib.jyvip.bak`。替换后**按原 ldid 伪签名结构重算 CodeDirectory 的 4KB 页哈希**（SHA-1 主目录 + SHA-256 备用目录，identifier / Requirements 原样保留），否则 amfid 会以 `code signature invalid` 拒绝加载被注入的 dylib，SpringBoard 会陷入崩溃循环（卡在注销转圈）。
 2. 把 `/var/mobile/Library/Preferences/ldys3Settings.plist` 的 `ldys3_apiHost` 改为 `http://127.0.0.1:1203`，属主改回 `mobile:mobile` 并 `killall -9 cfprefsd`。
 3. 本工具在 `127.0.0.1:1203` 起 HTTP 服务，用内置私钥签发 RS256 JWT（`expireTime = 4102444800`，2099-12-31）。
 4. 向 `com.zjx.springboard.xpc.server` 发 `ping`（`replyServerName = com.jy.vipmapper.reply`）→ SpringBoard 自动请求登录接口 → 拿到本工具签发的 JWT → 验签通过 → `loggedIn = 1`、`expireTime = 4102444800` → VIP 标志生效。
-5. 首次打补丁后需重启 SpringBoard 让 ellekit 重新加载 dylib；deb 版由守护进程自动 `killall -9 SpringBoard` 并持续每 5s ping，直到登录成功。
+5. 首次打补丁后需重启 SpringBoard 让 ellekit 重新加载 dylib；deb 版由守护进程自动 `killall -9 SpringBoard` 并持续每 5s ping，直到登录成功。守护进程在注销后会连续采样 SpringBoard PID：25 秒内起不来或 PID 不断变化（崩溃循环）就自动从备份还原原版 dylib 再注销一次，保证不会把设备卡死在注销界面。
 
 ## deb 版（无需 macOS）
 
 ### 安装
 
-1. 在 GitHub 仓库 → **Actions** → **Build deb** 运行记录里下载 Artifact `jyvipmapper-deb`（或用 Releases / 自行构建），得到 `jyvipmapper_1.0.0_iphoneos-arm64.deb`。
+1. 在 GitHub 仓库 → **Actions** → **Build deb** 运行记录里下载 Artifact `jyvipmapper-deb`（或用 Releases / 自行构建），得到 `jyvipmapper_1.0.1_iphoneos-arm64.deb`。
 2. 手机端安装（任选其一）：
    - Filza 点开 deb → Install；
-   - 或 SSH：`dpkg -i /var/mobile/jyvipmapper_1.0.0_iphoneos-arm64.deb`。
+   - 或 SSH：`dpkg -i /var/mobile/jyvipmapper_1.0.1_iphoneos-arm64.deb`。
 3. 安装脚本会加载 `/var/jb/Library/LaunchDaemons/com.jy.vipmapper.plist`，守护进程自动完成：打补丁 → 写 apiHost → 起伪装服务 → 注销 SpringBoard → 持续 ping 直到登录成功。约 10 秒后打开「佳影游戏厅2」即为会员状态。
 
 ### 命令行
@@ -42,6 +42,24 @@
 /var/jb/usr/local/bin/jyvipmapper restore   # 还原 dylib 与原配置
 /var/jb/usr/local/bin/jyvipmapper respring  # 注销 SpringBoard
 tail -f /var/jb/var/log/jyvipmapper.log     # 守护进程日志
+```
+
+### 故障恢复：装 1.0.0 后卡在注销界面转圈
+
+1.0.0 只改了 dylib 公钥字节、没重算代码签名，amfid 拒绝加载被改过的 `SpringBoardService.dylib`，SpringBoard 每次启动都被 dyld 终止 → 无限注销。补救步骤：
+
+1. **强制重启**：快速按一下 音量+ 松开 → 快速按一下 音量- 松开 → 长按侧边电源键直到出现苹果标志（iPhone 8 及更早：长按电源键+Home；iPhone 7：长按电源键+音量-）。
+2. 重启后越狱失效，进入原厂系统。打开 **Dopamine** → 右下角 **Settings/设置** → 关闭 **Tweak Injection（插件注入）** → 返回点 **Jailbreak**（此时越狱生效但不加载任何插件，SpringBoard 不会再崩）。
+3. 打开 **Sileo**（或 Filza）→ 已安装 → 卸载 **JY VIP Mapper**（1.0.0）。卸载脚本会自动把 `SpringBoardService.dylib.jyvip.bak` 还原成原版 dylib、移除 `ldys3_apiHost` 并卸载 LaunchDaemon。
+4. 回到 **Dopamine → 设置** → 重新打开 **Tweak Injection** → 按提示 **重启用户空间（Reboot Userspace）**。此时原版「佳影游戏厅2」插件正常加载，设备恢复原状。
+5. 再按下面「安装」步骤装 1.0.1 即可。
+
+如果 SSH 能连设备（越狱后 `ssh root@设备IP`，默认密码 `alpine`），第 3 步也可以直接执行：
+
+```sh
+launchctl bootout system /var/jb/Library/LaunchDaemons/com.jy.vipmapper.plist 2>/dev/null || true
+rm -f /var/jb/Library/LaunchDaemons/com.jy.vipmapper.plist
+dpkg -r com.jy.vipmapper
 ```
 
 ### 卸载
@@ -83,5 +101,6 @@ JYVIPMapper.xcodeproj/     Xcode 工程（含共享 scheme）
 ## 备注
 
 - 仅针对 `com.zjx.ldys3` 2.16.54：靠 406 字节厂家公钥定位，版本不同会提示「未识别」并跳过补丁。
+- 1.0.1 起修改 dylib 后会重算代码签名页哈希并用 `jyvipmapper status` 的 `signature:` 行自检（有效 / 无效）；哈希重算失败不会写盘，写盘后校验失败或注销后 SpringBoard 起不来都会自动还原备份。
 - 伪装服务只绑定 `127.0.0.1:1203`；`/f` 固定返回 `{"has": false}`。
 - App 形态（Swift）与 deb 形态共用同一套密钥与协议逻辑，二选一安装即可，不要同时使用。

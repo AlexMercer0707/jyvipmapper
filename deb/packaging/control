@@ -1,6 +1,6 @@
 Package: com.jy.vipmapper
 Name: JY VIP Mapper
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Description: 佳影游戏厅2 (com.zjx.ldys3) 2.16.54 解锁守护进程（Dopamine rootless /var/jb 布局）
 Maintainer: Alex
