@@ -1,0 +1,68 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          swift --version
+
+      - name: Build (Release, unsigned, arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project JYVIPMapper.xcodeproj \
+            -scheme JYVIPMapper \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP_DIR="build/Build/Products/Release-iphoneos"
+          APP="$APP_DIR/JYVIPMapper.app"
+          test -d "$APP"
+          echo "--- bundle ---"
+          ls -la "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist"
+          file "$APP/JYVIPMapper"
+          rm -rf Payload jyvipmapper-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r -y jyvipmapper-unsigned.ipa Payload
+          ls -lh jyvipmapper-unsigned.ipa
+          shasum -a 256 jyvipmapper-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: jyvipmapper-unsigned-ipa
+          path: jyvipmapper-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
