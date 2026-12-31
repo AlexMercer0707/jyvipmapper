@@ -1,0 +1,27 @@
+#!/bin/sh
+# 安装后：修权限 → 加载 LaunchDaemon（自动补丁 + 写配置 + 起本地伪装服务 + 触发登录）
+JB=/var/jb
+BIN="$JB/usr/local/bin/jyvipmapper"
+PLIST="$JB/Library/LaunchDaemons/com.jy.vipmapper.plist"
+LOG="$JB/var/log"
+
+mkdir -p "$LOG" 2>/dev/null || true
+chown root:wheel "$BIN" "$PLIST" 2>/dev/null || true
+chmod 755 "$BIN" 2>/dev/null || true
+chmod 644 "$PLIST" 2>/dev/null || true
+
+LC="$JB/bin/launchctl"
+[ -x "$LC" ] || LC="$JB/usr/bin/launchctl"
+[ -x "$LC" ] || LC=launchctl
+
+"$LC" unload "$PLIST" >/dev/null 2>&1 || true
+if ! "$LC" load -w "$PLIST" >/dev/null 2>&1; then
+    "$LC" load -w /Library/LaunchDaemons/com.jy.vipmapper.plist >/dev/null 2>&1 || true
+    if ! "$LC" bootstrap system "$PLIST" >/dev/null 2>&1; then
+        "$LC" bootstrap system /Library/LaunchDaemons/com.jy.vipmapper.plist >/dev/null 2>&1 || true
+    fi
+fi
+
+sleep 2
+"$BIN" status 2>&1 | while read -r line; do echo "jyvipmapper: $line"; done || true
+exit 0

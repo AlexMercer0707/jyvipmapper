@@ -1,0 +1,21 @@
+#!/bin/sh
+# 卸载 / 升级前：还原 dylib 与 ldys3Settings，停止并卸载 LaunchDaemon
+JB=/var/jb
+BIN="$JB/usr/local/bin/jyvipmapper"
+PLIST="$JB/Library/LaunchDaemons/com.jy.vipmapper.plist"
+
+case "$1" in
+    remove|deconfigure|upgrade)
+        if [ -x "$BIN" ]; then
+            "$BIN" restore >/dev/null 2>&1 || true
+        fi
+        LC="$JB/bin/launchctl"
+        [ -x "$LC" ] || LC="$JB/usr/bin/launchctl"
+        [ -x "$LC" ] || LC=launchctl
+        "$LC" unload "$PLIST" >/dev/null 2>&1 || true
+        "$LC" unload /Library/LaunchDaemons/com.jy.vipmapper.plist >/dev/null 2>&1 || true
+        "$LC" bootout system/com.jy.vipmapper >/dev/null 2>&1 || true
+        /usr/bin/killall -9 SpringBoard >/dev/null 2>&1 || /var/jb/usr/bin/killall -9 SpringBoard >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0

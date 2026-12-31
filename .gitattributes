@@ -4,3 +4,7 @@
 *.xcscheme text eol=lf
 *.plist text eol=lf
 *.yaml text eol=lf
+
+# Linux/deb 脚本必须保持 LF
+*.sh text eol=lf
+deb/** text eol=lf

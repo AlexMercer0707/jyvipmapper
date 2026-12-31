@@ -1,0 +1,47 @@
+name: Build deb
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deb/**'
+      - '.github/workflows/build-deb.yml'
+  workflow_dispatch:
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (clang + lld + dpkg-deb)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld dpkg-dev file xz-utils
+          sudo apt-get install -y -qq ldid || echo "ldid package not available, will skip ad-hoc signing"
+          clang --version | head -1
+          ls -la /usr/bin/ld64.lld /usr/bin/ld.lld* 2>/dev/null || true
+          which ldid || true
+
+      - name: Fetch iPhoneOS SDK (headers + .tbd stubs)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdk-src
+          cd sdk-src
+          git sparse-checkout set iPhoneOS15.6.sdk
+          cd ..
+          ls sdk-src/iPhoneOS15.6.sdk | head
+          echo "SDK=$PWD/sdk-src/iPhoneOS15.6.sdk" >> "$GITHUB_ENV"
+
+      - name: Build deb
+        run: bash deb/build.sh
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: jyvipmapper-deb
+          path: |
+            deb/dist/*.deb
+            deb/dist/SHA256SUMS.txt
+          if-no-files-found: error
